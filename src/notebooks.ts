@@ -34,6 +34,7 @@ export type NotebookSummary = Pick<Notebook, "id" | "title" | "contact" | "creat
   completed: boolean;
   pinned?: boolean;
   tags?: string[];
+  openFollowups?: number;
 };
 export function emptyConversation(relation: Relation = "general"): SavedConversation {
   return { schema: 1, rubric: RUBRIC, messages: [], self: "", other: "对方", relation,
@@ -57,12 +58,18 @@ export function fillNotebook(n: Notebook, conversation: SavedConversation, title
   return { ...n, title: title.trim().slice(0, 100) || n.title, contact: contact.trim().slice(0, 80) || conversation.other,
     updatedAt: new Date().toISOString(), draft: "", conversation, scenes: {} };
 }
+const FOLLOWUP_KINDS = new Set(["boundary", "invitation", "commitment", "question", "cancellation"]);
 export function summarizeNotebook(n: Notebook): NotebookSummary {
+  const messageIds = new Set(n.conversation.messages.map((m) => m.id));
+  const openFollowups = Object.values(n.conversation.events).filter(
+    (e) => FOLLOWUP_KINDS.has(e.kind) && messageIds.has(e.id) && (!n.followups?.[e.id] || n.followups[e.id].status === "open"),
+  ).length;
   return { id: n.id, title: n.title, contact: n.contact, createdAt: n.createdAt, updatedAt: n.updatedAt,
     deletedAt: n.deletedAt,
     relation: n.folderRelation ?? n.conversation.relation, count: n.conversation.messages.length,
     analyzed: !!n.conversation.overview || Object.keys(n.conversation.lines).length > 0,
-    completed: n.conversation.completed, ...(n.pinned ? { pinned: true } : {}), ...(n.tags?.length ? { tags: n.tags } : {}) };
+    completed: n.conversation.completed, ...(n.pinned ? { pinned: true } : {}), ...(n.tags?.length ? { tags: n.tags } : {}),
+    ...(openFollowups ? { openFollowups } : {}) };
 }
 export function moveNotebook(n: Notebook, relation: Relation, contact: string): Notebook {
   return { ...n, folderRelation: relation, contact: contact.trim().slice(0, 80) || n.contact,

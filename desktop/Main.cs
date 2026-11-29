@@ -18,8 +18,8 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 [assembly: System.Reflection.AssemblyTitle("对话手记")]
-[assembly: System.Reflection.AssemblyVersion("1.1.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.6.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.7.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.7.0")]
 
 namespace ConversationNotes
 {
@@ -292,15 +292,30 @@ namespace ConversationNotes
         internal const string Endpoint = "https://api.github.com/repos/Alpasto-25/conversation-notes/releases/latest";
         internal const string Page = "https://github.com/Alpasto-25/conversation-notes/releases/latest";
         internal const string QuarkPage = "https://pan.quark.cn/s/7894e2647abc?pwd=LQxA";
+        internal const long MaxAssetBytes = 167772160L;
+        private static readonly Regex AssetPattern = new Regex("^ConversationNotes-Setup-(\\d{1,4}\\.\\d{1,4}\\.\\d{1,4})-x64\\.exe$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex ShaPattern = new Regex("^[a-f0-9]{64}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private readonly HttpClient client;
+        private readonly HttpClient downloadClient;
+        private readonly bool ownsDownloadClient;
         private readonly SemaphoreSlim gate = new SemaphoreSlim(1, 1);
+        private readonly object downloadedLock = new object();
         private DateTime expires = DateTime.MinValue;
         private object cached;
         private ApiException failure;
+        private string lastDownloadedPath;
+        private string lastDownloadedSha256;
         internal ReleaseClient(HttpClient testingClient = null)
         {
             client = testingClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
             client.Timeout = TimeSpan.FromSeconds(10);
+            if (testingClient != null) { downloadClient = testingClient; ownsDownloadClient = false; }
+            else
+            {
+                downloadClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+                downloadClient.Timeout = TimeSpan.FromMinutes(10);
+                ownsDownloadClient = true;
+            }
         }
         internal async Task<object> Check(CancellationToken token, bool fresh = false)
         {
@@ -352,6 +367,180 @@ namespace ConversationNotes
             }
             finally { gate.Release(); }
         }
+        internal static bool IsAllowedAssetUrl(string url, string asset)
+        {
+            if (String.IsNullOrEmpty(url) || String.IsNullOrEmpty(asset)) return false;
+            Match match = AssetPattern.Match(asset);
+            if (!match.Success) return false;
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            if (uri.Scheme != "https" || !uri.IsDefaultPort || !String.IsNullOrEmpty(uri.UserInfo) || !String.IsNullOrEmpty(uri.Query) || !String.IsNullOrEmpty(uri.Fragment)) return false;
+            if (!uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)) return false;
+            return uri.AbsolutePath == "/Alpasto-25/conversation-notes/releases/download/v" + match.Groups[1].Value + "/" + asset;
+        }
+        internal static bool IsAllowedRedirectUri(Uri uri)
+        {
+            if (uri == null || uri.Scheme != "https" || !uri.IsDefaultPort || !String.IsNullOrEmpty(uri.UserInfo) || !String.IsNullOrEmpty(uri.Fragment)) return false;
+            string host = uri.Host.ToLowerInvariant();
+            return host == "github.com" || host.EndsWith(".githubusercontent.com", StringComparison.Ordinal);
+        }
+        private static string HexLower(byte[] bytes)
+        {
+            StringBuilder builder = new StringBuilder(bytes.Length * 2);
+            for (int i = 0; i < bytes.Length; i++) builder.Append(bytes[i].ToString("x2", System.Globalization.CultureInfo.InvariantCulture));
+            return builder.ToString();
+        }
+        private static string FileSha256(string path)
+        {
+            using (SHA256 sha = SHA256.Create())
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                return HexLower(sha.ComputeHash(stream));
+            }
+        }
+        internal async Task<object> Download(Dictionary<string, object> payload, string fallbackRoot, Action<long, long> onProgress, CancellationToken token, string explicitDirectory = null)
+        {
+            string asset = Json.Text(payload, "asset");
+            string url = Json.Text(payload, "url");
+            string expectedSha = Json.Text(payload, "sha256").ToLowerInvariant();
+            if (!IsAllowedAssetUrl(url, asset)) throw new ApiException(400, "安装包下载地址未通过安全校验。");
+            if (expectedSha.Length > 0 && !ShaPattern.IsMatch(expectedSha)) throw new ApiException(400, "安装包哈希格式无效。");
+            string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            string targetDir;
+            string locationLabel;
+            if (!String.IsNullOrEmpty(explicitDirectory)) { targetDir = explicitDirectory; locationLabel = "指定目录"; }
+            else if (Directory.Exists(downloads)) { targetDir = downloads; locationLabel = "下载"; }
+            else { targetDir = Path.Combine(fallbackRoot, "updates"); locationLabel = "应用更新目录"; }
+            Directory.CreateDirectory(targetDir);
+            string tempPath = Path.Combine(targetDir, "." + asset + "." + Guid.NewGuid().ToString("N") + ".part");
+            try
+            {
+                Uri currentUri = new Uri(url);
+                HttpResponseMessage finalResponse = null;
+                try
+                {
+                    for (int hop = 0; hop <= 5; hop++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, currentUri))
+                        {
+                            request.Headers.UserAgent.ParseAdd("ConversationNotes-UpdateDownload");
+                            HttpResponseMessage response;
+                            try { response = await downloadClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); }
+                            catch (OperationCanceledException) { throw; }
+                            catch { throw new ApiException(502, "无法连接更新下载源，请检查网络或改用夸克网盘下载。"); }
+                            int status = (int)response.StatusCode;
+                            if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
+                            {
+                                Uri location = response.Headers.Location;
+                                response.Dispose();
+                                if (hop == 5 || location == null) throw new ApiException(502, "下载跳转次数过多或地址缺失，已停止下载。");
+                                Uri nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+                                if (!IsAllowedRedirectUri(nextUri)) throw new ApiException(502, "下载跳转地址未通过安全校验，已停止下载。");
+                                currentUri = nextUri;
+                                continue;
+                            }
+                            if (!response.IsSuccessStatusCode)
+                            {
+                                response.Dispose();
+                                throw new ApiException(502, "更新安装包暂不可下载，请稍后重试或改用夸克网盘。");
+                            }
+                            finalResponse = response;
+                            break;
+                        }
+                    }
+                    if (finalResponse == null) throw new ApiException(502, "无法获取安装包响应，请稍后重试。");
+                    long total = finalResponse.Content.Headers.ContentLength.HasValue ? finalResponse.Content.Headers.ContentLength.Value : -1L;
+                    if (total > MaxAssetBytes) throw new ApiException(413, "安装包体积超出安全上限，已停止下载。");
+                    long received = 0;
+                    byte firstByte = 0, secondByte = 0;
+                    string actualSha;
+                    using (SHA256 sha = SHA256.Create())
+                    using (Stream source = await finalResponse.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                    using (FileStream output = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 32768))
+                    {
+                        byte[] buffer = new byte[32768];
+                        int lastTick = Environment.TickCount - 200;
+                        if (onProgress != null) onProgress(0L, total);
+                        int count;
+                        while ((count = await source.ReadAsync(buffer, 0, buffer.Length, token).ConfigureAwait(false)) > 0)
+                        {
+                            if (received == 0 && count >= 1) firstByte = buffer[0];
+                            if (received == 0 && count >= 2) secondByte = buffer[1];
+                            else if (received == 1 && count >= 1) secondByte = buffer[0];
+                            received += count;
+                            if (received > MaxAssetBytes) throw new ApiException(413, "安装包体积超出安全上限，已停止下载。");
+                            sha.TransformBlock(buffer, 0, count, null, 0);
+                            await output.WriteAsync(buffer, 0, count, token).ConfigureAwait(false);
+                            int nowTick = Environment.TickCount;
+                            if (onProgress != null && unchecked(nowTick - lastTick) >= 120)
+                            {
+                                lastTick = nowTick;
+                                onProgress(received, total);
+                            }
+                        }
+                        sha.TransformFinalBlock(new byte[0], 0, 0);
+                        actualSha = HexLower(sha.Hash);
+                    }
+                    if (received < 2 || firstByte != (byte)'M' || secondByte != (byte)'Z')
+                        throw new ApiException(502, "下载内容不是有效的 Windows 安装程序，已停止保存。");
+                    if (expectedSha.Length == 64 && actualSha != expectedSha)
+                        throw new ApiException(502, "安装包 SHA-256 校验未通过，已停止保存。");
+                    if (onProgress != null) onProgress(received, total > 0 ? total : received);
+                    string finalPath = Path.Combine(targetDir, asset);
+                    try
+                    {
+                        if (File.Exists(finalPath)) File.Delete(finalPath);
+                        File.Move(tempPath, finalPath);
+                    }
+                    catch (IOException)
+                    {
+                        string stem = Path.GetFileNameWithoutExtension(asset);
+                        string ext = Path.GetExtension(asset);
+                        finalPath = Path.Combine(targetDir, stem + "-" + DateTime.Now.ToString("HHmmss", System.Globalization.CultureInfo.InvariantCulture) + ext);
+                        File.Move(tempPath, finalPath);
+                    }
+                    lock (downloadedLock)
+                    {
+                        lastDownloadedPath = finalPath;
+                        lastDownloadedSha256 = actualSha;
+                    }
+                    return new { saved = true, asset = Path.GetFileName(finalPath), location = locationLabel, bytes = received, sha256 = actualSha, canInstall = true, canReveal = true };
+                }
+                finally
+                {
+                    if (finalResponse != null) finalResponse.Dispose();
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            }
+        }
+        private string VerifiedDownloadedPath()
+        {
+            string path, sha;
+            lock (downloadedLock) { path = lastDownloadedPath; sha = lastDownloadedSha256; }
+            if (String.IsNullOrEmpty(path) || String.IsNullOrEmpty(sha) || !File.Exists(path))
+                throw new ApiException(404, "未找到刚下载的安装包，请重新下载。");
+            if (FileSha256(path) != sha)
+                throw new ApiException(502, "安装包内容已发生变化，出于安全考虑请重新下载。");
+            return path;
+        }
+        internal object OpenDownloaded(Action<string> opener = null)
+        {
+            string path = VerifiedDownloadedPath();
+            if (opener != null) opener(path);
+            else System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+            return new { opened = true };
+        }
+        internal object RevealDownloaded(Action<string> opener = null)
+        {
+            string path = VerifiedDownloadedPath();
+            if (opener != null) opener(path);
+            else System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "/select,\"" + path + "\"") { UseShellExecute = true });
+            return new { opened = true };
+        }
         internal static object Open(Action<string> opener = null)
         {
             if (opener != null) opener(Page);
@@ -364,7 +553,11 @@ namespace ConversationNotes
             else System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(QuarkPage) { UseShellExecute = true });
             return new { opened = true };
         }
-        public void Dispose() { client.Dispose(); }
+        public void Dispose()
+        {
+            client.Dispose();
+            if (ownsDownloadClient) downloadClient.Dispose();
+        }
     }
 
     internal sealed class ModelClient : IDisposable
@@ -459,8 +652,14 @@ namespace ConversationNotes
                                     catch (OperationCanceledException) { throw; }
                                     catch { /* Unrecognized bodies keep the generic failure. */ }
                                 }
+                                if (provider == "openrouter" && code == 502) {
+                                    try { if (DecisionRefused(Json.Decode(await ReadBody(response, deadline.Token)))) errorCode = "openrouter_decision_refused"; }
+                                    catch (OperationCanceledException) { throw; }
+                                    catch { /* Unrecognized bodies keep the generic failure. */ }
+                                }
                                 throw new ApiException(code >= 400 && code < 600 ? code : 502,
-                                    errorCode == null ? ErrorMessage(code, provider) : ProviderName(provider) + "：当前判断请求过大，请缩小聊天范围后重试。", errorCode);
+                                    errorCode == "openrouter_decision_refused" ? DecisionRefusalMessage
+                                    : errorCode == null ? ErrorMessage(code, provider) : ProviderName(provider) + "：当前判断请求过大，请缩小聊天范围后重试。", errorCode);
                             }
                             try {
                                 Dictionary<string, object> value = Json.Decode(await ReadBody(response, deadline.Token));
@@ -620,6 +819,13 @@ namespace ConversationNotes
                 }
                 return Encoding.UTF8.GetString(result.ToArray());
             }
+        }
+        internal const string DecisionRefusalMessage = "OpenRouter：OpenAI Decisions 拒绝回答本次判断（HTTP 502），不是余额不足。已完成的分析保留；可改选 Jev + DeepSeek 或仅 DeepSeek 后重试。";
+        internal static bool DecisionRefused(Dictionary<string, object> value)
+        {
+            object error;
+            return value != null && value.TryGetValue("error", out error) && error is Dictionary<string, object>
+                && Json.Text((Dictionary<string, object>)error, "message").StartsWith("OpenAI refused to answer question ", StringComparison.Ordinal);
         }
         internal static string BudgetErrorCode(Dictionary<string, object> value)
         {
@@ -819,6 +1025,9 @@ namespace ConversationNotes
                 else if (method == "evaluate") result = await model.Evaluate(payload, cancellation.Token);
                 else if (method == "recognizeScreenshot") result = await model.RecognizeScreenshot(payload, cancellation.Token);
                 else if (method == "checkUpdates") { object fresh; result = await releases.Check(cancellation.Token, payload.TryGetValue("fresh", out fresh) && fresh is bool && (bool)fresh); }
+                else if (method == "downloadUpdate") result = await releases.Download(payload, dataRoot, delegate(long received, long total) { Progress(id, received, total); }, cancellation.Token);
+                else if (method == "openDownloadedUpdate") result = releases.OpenDownloaded();
+                else if (method == "revealDownloadedUpdate") result = releases.RevealDownloaded();
                 else if (method == "openRelease") result = ReleaseClient.Open();
                 else if (method == "openQuark") result = ReleaseClient.OpenQuark();
                 else if (method == "openExternal") result = OfficialLinks.Open(Json.Text(payload, "url"));
@@ -826,7 +1035,7 @@ namespace ConversationNotes
                 Reply(id, true, result);
             }
             catch (ApiException error) { Reply(id, false, new { status = error.Status, error = error.Message, code = error.Code }); }
-            catch (OperationCanceledException) { Reply(id, false, new { status = 499, error = "分析已停止或连接超时，请稍后继续。" }); }
+            catch (OperationCanceledException) { Reply(id, false, new { status = 499, error = "操作已取消或连接超时，请稍后继续。" }); }
             catch { Reply(id, false, new { status = 502, error = "操作失败，请检查网络与本机存储后重试。" }); }
             finally
             {
@@ -840,6 +1049,19 @@ namespace ConversationNotes
                     cancellation.Dispose();
                 }
             }
+        }
+        private void Progress(string id, long received, long total)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                if (!IsHandleCreated) return;
+                try { BeginInvoke((Action)delegate { Progress(id, received, total); }); }
+                catch (InvalidOperationException) { }
+                return;
+            }
+            if (web.CoreWebView2 != null)
+                web.CoreWebView2.PostWebMessageAsJson(Json.Encode(new { id = id, progress = new { received = received, total = total } }));
         }
         private void Reply(string id, bool ok, object value)
         {

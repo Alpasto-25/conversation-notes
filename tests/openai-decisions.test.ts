@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, recognizeScreenshotPayload } from '../server/provider';
 import { getProviderConfig } from '../server/provider-config';
-import { normalizeOpenRouterResult, parseScreenshotText, screenshotChatText, screenshotInputSchema, OPENAI_DECISION_MODEL } from '../shared/openrouter';
+import { normalizeOpenRouterResult, openRouterRefusalCode, OPENROUTER_REFUSAL_CODE, OPENROUTER_REFUSAL_MESSAGE, parseScreenshotText, screenshotChatText, screenshotInputSchema, OPENAI_DECISION_MODEL } from '../shared/openrouter';
+import { ProviderError } from '../shared/provider-contract';
 import { addUsage, combineAnalysisUsage, type AnalysisUsage } from '../shared/usage';
 import { summarizeModelUsage } from '../shared/billing';
 import { newNotebook } from '../src/notebooks';
@@ -21,6 +22,37 @@ test('OpenAI Decisions retains the OpenRouter decision wire format and actual co
     return Response.json({ model: OPENAI_DECISION_MODEL, answers: { visible: { type: 'noul', noul: .9 } }, usage: { input_tokens: 250, output_tokens: 0, cost: .000025 } });
   });
   assert.equal(calls, 1); assert.equal(result.usage.input_tokens, 250); assert.equal(result.usage.requests, 1); assert.equal(result.usage.cost_usd, .000025);
+});
+
+test('OpenAI question refusal is distinct from a service outage and never retries or exposes provider text', async () => {
+  let calls = 0;
+  await assert.rejects(evaluate({ state: { text: '合成消息' }, questions: { strategy: { type: 'noul', instructions: 'Is the wording direct?' } } }, undefined, config(), async () => {
+    calls++;
+    return Response.json({ error: { code: 502, message: 'OpenAI refused to answer question "private-question-and-key"', metadata: { raw: 'synthetic-openrouter-test-key private chat' } } }, { status: 502 });
+  }), error => {
+    assert.ok(error instanceof ProviderError);
+    assert.equal(error.status, 502); assert.equal(error.providerCode, OPENROUTER_REFUSAL_CODE);
+    assert.equal(error.message, OPENROUTER_REFUSAL_MESSAGE);
+    assert.doesNotMatch(error.message, /private|synthetic|服务暂不可用/);
+    return true;
+  });
+  assert.equal(calls, 1);
+  for (const body of [null, {}, { error: { message: 502 } }, { error: { message: 'Provider returned error' } }, { message: 'OpenAI refused to answer question "x"' }])
+    assert.equal(openRouterRefusalCode(body), undefined);
+});
+
+test('an unrecognized OpenRouter 502 keeps generic handling without exposing its body', async () => {
+  for (const body of ['not JSON private chat', JSON.stringify({ error: { message: 'private unrelated provider error' } })])
+    await assert.rejects(evaluate({ state: 'test', questions: {} }, undefined, config(), async () => new Response(body, { status: 502 })), error => {
+      assert.ok(error instanceof ProviderError); assert.equal(error.providerCode, undefined); assert.doesNotMatch(error.message, /private/); return true;
+    });
+});
+
+test('a typed refusal cannot become a zero probability or a successful supplement', () => {
+  assert.throws(() => normalizeOpenRouterResult({ model: OPENAI_DECISION_MODEL,
+    answers: { strategy: { type: 'refusal' } }, usage: { input_tokens: 30, output_tokens: 0 } }), error => {
+    assert.ok(error instanceof ProviderError); assert.equal(error.providerCode, OPENROUTER_REFUSAL_CODE); return true;
+  });
 });
 
 test('unknown costs remain unknown when aggregating; actual zero and mixed-currency model groups survive backup validation', () => {

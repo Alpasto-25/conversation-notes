@@ -2,6 +2,14 @@ import { z } from 'zod';
 import { ProviderError } from './provider-contract';
 
 export const OPENAI_DECISION_MODEL = 'openai/gpt-6-luna-decisions';
+export const OPENROUTER_REFUSAL_CODE = 'openrouter_decision_refused';
+export const OPENROUTER_REFUSAL_MESSAGE = 'OpenRouter：OpenAI Decisions 拒绝回答本次判断（HTTP 502），不是余额不足。已完成的分析保留；可改选 Jev + DeepSeek 或仅 DeepSeek 后重试。';
+export function openRouterRefusalCode(value: unknown) {
+  // Only classify the gateway's fixed refusal prefix. Never expose its question ID or body.
+  const error = (value as { error?: { message?: unknown } } | null)?.error;
+  return typeof error?.message === 'string' && error.message.startsWith('OpenAI refused to answer question ')
+    ? OPENROUTER_REFUSAL_CODE : undefined;
+}
 export const SCREENSHOT_MODEL = 'openai/gpt-6-luna';
 export type ScreenshotProvider = 'openrouter' | 'deepseek';
 export const SCREENSHOT_PROVIDERS = {
@@ -25,6 +33,8 @@ export const SCREENSHOT_INSTRUCTIONS = `Transcribe the visible two-person chat i
 export function normalizeOpenRouterResult(value: unknown) {
   if (!value || typeof value !== 'object') return value;
   const raw = value as Record<string, any>, usage = raw.usage;
+  if (raw.answers && typeof raw.answers === 'object' && Object.values(raw.answers).some((answer: any) => answer?.type === 'refusal'))
+    throw new ProviderError(502, OPENROUTER_REFUSAL_MESSAGE, OPENROUTER_REFUSAL_CODE);
   if (!usage || typeof usage !== 'object') return value;
   const cost = typeof usage.cost === 'number' && Number.isFinite(usage.cost) && usage.cost >= 0 ? usage.cost : undefined;
   const hit = usage.prompt_tokens_details?.cached_tokens ?? usage.input_tokens_details?.cached_tokens;

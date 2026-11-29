@@ -80,6 +80,8 @@ public final class MainActivity extends Activity {
     private ApiException releaseFailure;
     private long releaseExpires;
     private final Object releaseLock = new Object();
+    private File lastUpdateApk;
+    private String lastUpdateSha256;
     private WebView web;
     private FrameLayout root;
     private SharedPreferences prefs;
@@ -471,8 +473,14 @@ public final class MainActivity extends Activity {
                             if (input != null) errorCode = budgetErrorCode(new JSONObject(new String(readLimited(input, 2000000, false), StandardCharsets.UTF_8)));
                         } catch (Exception ignored) { /* Unrecognized bodies keep the generic failure. */ }
                     }
+                    if (provider.equals("openrouter") && code == 502) {
+                        try (InputStream input = connection.getErrorStream()) {
+                            if (input != null && decisionRefused(new JSONObject(new String(readLimited(input, 2000000, false), StandardCharsets.UTF_8)))) errorCode = "openrouter_decision_refused";
+                        } catch (Exception ignored) { /* Unrecognized bodies keep the generic failure. */ }
+                    }
                     throw new ApiException(code >= 400 && code < 600 ? code : 502,
-                        errorCode == null ? httpMessage(code, provider) : provider + "：当前判断请求过大，请缩小聊天范围后重试。", errorCode);
+                        "openrouter_decision_refused".equals(errorCode) ? DECISION_REFUSAL_MESSAGE
+                        : errorCode == null ? httpMessage(code, provider) : provider + "：当前判断请求过大，请缩小聊天范围后重试。", errorCode);
                 }
                 try (InputStream input = connection.getInputStream()) {
                     JSONObject value = new JSONObject(new String(readLimited(input, 4000000, false), StandardCharsets.UTF_8));
@@ -548,6 +556,11 @@ public final class MainActivity extends Activity {
         for (String name : new String[]{"prompt_cache_hit_tokens", "prompt_cache_miss_tokens"}) if (usage.has(name)) tokens.put(name, usage.get(name));
         return new JSONObject().put("format", "deepseek-weights-v4").put("model", value.getString("model")).put("requestId", value.optString("id")).put("json", content).put("usage", tokens);
     }
+    private static final String DECISION_REFUSAL_MESSAGE = "OpenRouter：OpenAI Decisions 拒绝回答本次判断（HTTP 502），不是余额不足。已完成的分析保留；可改选 Jev + DeepSeek 或仅 DeepSeek 后重试。";
+    private static boolean decisionRefused(JSONObject value) {
+        JSONObject error = value.optJSONObject("error");
+        return error != null && error.optString("message").startsWith("OpenAI refused to answer question ");
+    }
     private String httpName(String provider) {
         return provider.equals("deepseek") ? "DeepSeek" : provider.equals("typesafe") ? "TypeSafe" : provider.equals("vercel") ? "Vercel AI Gateway" : "OpenRouter";
     }
@@ -596,6 +609,208 @@ public final class MainActivity extends Activity {
             throw releaseFailure;
         } finally { connections.remove(id); connection.disconnect(); }
       }
+    }
+    private static boolean isAllowedApkAssetUrl(String url, String asset) {
+        if (url == null || asset == null || !asset.matches("conversation-notes-\\d{1,4}\\.\\d{1,4}\\.\\d{1,4}\\.apk")) return false;
+        String ver = asset.substring("conversation-notes-".length(), asset.length() - ".apk".length());
+        try {
+            URL parsed = new URL(url);
+            return "https".equals(parsed.getProtocol()) && parsed.getUserInfo() == null
+                && (parsed.getPort() == -1 || parsed.getPort() == 443)
+                && parsed.getQuery() == null && parsed.getRef() == null
+                && "github.com".equalsIgnoreCase(parsed.getHost())
+                && ("/Alpasto-25/conversation-notes/releases/download/v" + ver + "/" + asset).equals(parsed.getPath());
+        } catch (Exception ignored) { return false; }
+    }
+    private static boolean isAllowedRedirectUrl(URL parsed) {
+        if (parsed == null || !"https".equals(parsed.getProtocol()) || parsed.getUserInfo() != null
+            || (parsed.getPort() != -1 && parsed.getPort() != 443) || parsed.getRef() != null) return false;
+        String host = parsed.getHost() == null ? "" : parsed.getHost().toLowerCase(java.util.Locale.ROOT);
+        return "github.com".equals(host) || host.endsWith(".githubusercontent.com");
+    }
+    private static String hexLower(byte[] bytes) {
+        StringBuilder out = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) out.append(String.format(java.util.Locale.ROOT, "%02x", b & 0xff));
+        return out.toString();
+    }
+    private static String fileSha256(File file) throws Exception {
+        java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[32768];
+            int count;
+            while ((count = in.read(buf)) != -1) digest.update(buf, 0, count);
+        }
+        return hexLower(digest.digest());
+    }
+    private boolean copyApkToDownloads(File apk, String displayName) {
+        if (Build.VERSION.SDK_INT < 29) return false;
+        android.content.ContentResolver resolver = getContentResolver();
+        Uri item = null;
+        try {
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/vnd.android.package-archive");
+            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+            item = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (item == null) return false;
+            try (InputStream in = new FileInputStream(apk); OutputStream out = resolver.openOutputStream(item, "wt")) {
+                if (out == null) throw new java.io.IOException("Download stream unavailable");
+                byte[] buf = new byte[65536];
+                int count;
+                while ((count = in.read(buf)) != -1) out.write(buf, 0, count);
+            }
+            values.clear();
+            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(item, values, null, null);
+            return true;
+        } catch (Exception ignored) {
+            if (item != null) try { resolver.delete(item, null, null); } catch (Exception ignoredDelete) {}
+            return false;
+        }
+    }
+    private void deliverProgress(String id, long received, long total) {
+        runOnUiThread(() -> {
+            if (destroyed) return;
+            try {
+                JSONObject progress = new JSONObject().put("received", received).put("total", total);
+                web.evaluateJavascript("window.__dialogueNativeProgress && window.__dialogueNativeProgress("
+                    + JSONObject.quote(id) + "," + progress.toString() + ")", null);
+            } catch (Exception ignored) {}
+        });
+    }
+    private JSONObject downloadUpdate(String id, JSONObject input) throws Exception {
+        String asset = input.optString("asset");
+        String url = input.optString("url");
+        String expectedSha = input.optString("sha256").toLowerCase(java.util.Locale.ROOT);
+        if (!isAllowedApkAssetUrl(url, asset)) throw new ApiException(400, "安装包下载地址未通过安全校验。");
+        if (!expectedSha.isEmpty() && !expectedSha.matches("[a-f0-9]{64}")) throw new ApiException(400, "安装包哈希格式无效。");
+        File directory = new File(getCacheDir(), "updates");
+        if (!directory.isDirectory() && !directory.mkdirs()) throw new ApiException(502, "无法创建更新缓存目录，请检查手机存储空间。");
+        File[] previous = directory.listFiles();
+        if (previous != null) for (File old : previous) if (!old.getName().equals(asset)) old.delete();
+        File tempFile = new File(directory, "." + asset + "." + java.util.UUID.randomUUID().toString() + ".part");
+        HttpURLConnection connection = null;
+        try {
+            URL current = new URL(url);
+            for (int hop = 0; hop <= 5; hop++) {
+                if (cancelled.contains(id) || destroyed || Thread.currentThread().isInterrupted())
+                    throw new ApiException(499, "已取消安装包下载。");
+                connection = (HttpURLConnection) current.openConnection();
+                connections.put(id, connection);
+                connection.setInstanceFollowRedirects(false);
+                connection.setRequestMethod("GET");
+                connection.setConnectTimeout(15000);
+                connection.setReadTimeout(30000);
+                connection.setRequestProperty("User-Agent", "ConversationNotes-UpdateDownload");
+                int code = connection.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String location = connection.getHeaderField("Location");
+                    connections.remove(id);
+                    connection.disconnect();
+                    connection = null;
+                    if (hop == 5 || location == null || location.isEmpty())
+                        throw new ApiException(502, "下载跳转次数过多或地址缺失，已停止下载。");
+                    URL next = new URL(current, location);
+                    if (!isAllowedRedirectUrl(next))
+                        throw new ApiException(502, "下载跳转地址未通过安全校验，已停止下载。");
+                    current = next;
+                    continue;
+                }
+                if (code < 200 || code >= 300) {
+                    throw new ApiException(502, "更新安装包暂不可下载，请稍后重试或改用夸克网盘。");
+                }
+                break;
+            }
+            if (connection == null) throw new ApiException(502, "无法连接更新下载源，请稍后重试。");
+            long total = connection.getContentLengthLong();
+            if (total > 167772160L) throw new ApiException(413, "安装包体积超出安全上限，已停止下载。");
+            long received = 0;
+            byte[] header = new byte[4];
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            long lastReport = 0;
+            deliverProgress(id, 0L, total);
+            try (InputStream stream = connection.getInputStream(); FileOutputStream out = new FileOutputStream(tempFile)) {
+                byte[] buf = new byte[32768];
+                int count;
+                while ((count = stream.read(buf)) != -1) {
+                    if (cancelled.contains(id) || destroyed || Thread.currentThread().isInterrupted())
+                        throw new ApiException(499, "已取消安装包下载。");
+                    for (int i = 0; i < count && received + i < 4; i++) header[(int)(received + i)] = buf[i];
+                    received += count;
+                    if (received > 167772160L) throw new ApiException(413, "安装包体积超出安全上限，已停止下载。");
+                    digest.update(buf, 0, count);
+                    out.write(buf, 0, count);
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (now - lastReport >= 120) {
+                        lastReport = now;
+                        deliverProgress(id, received, total);
+                    }
+                }
+            }
+            if (received < 4 || header[0] != 0x50 || header[1] != 0x4B || header[2] != 0x03 || header[3] != 0x04)
+                throw new ApiException(502, "下载内容不是有效的 Android 安装包，已停止保存。");
+            String actualSha = hexLower(digest.digest());
+            if (!expectedSha.isEmpty() && !actualSha.equals(expectedSha))
+                throw new ApiException(502, "安装包 SHA-256 校验未通过，已停止保存。");
+            deliverProgress(id, received, total > 0 ? total : received);
+            File finalApk = new File(directory, asset);
+            if (finalApk.exists() && !finalApk.delete()) throw new ApiException(502, "无法替换旧安装包缓存，请重试。");
+            if (!tempFile.renameTo(finalApk)) throw new ApiException(502, "无法保存安装包，请检查手机存储空间。");
+            synchronized (releaseLock) {
+                lastUpdateApk = finalApk;
+                lastUpdateSha256 = actualSha;
+            }
+            boolean savedToDownloads = copyApkToDownloads(finalApk, asset);
+            return new JSONObject()
+                .put("saved", true)
+                .put("asset", finalApk.getName())
+                .put("location", savedToDownloads ? "系统「下载」文件夹" : "应用更新缓存")
+                .put("bytes", received)
+                .put("sha256", actualSha)
+                .put("canInstall", true);
+        } catch (ApiException error) {
+            throw error;
+        } catch (Exception error) {
+            if (cancelled.contains(id) || destroyed || Thread.currentThread().isInterrupted())
+                throw new ApiException(499, "已取消安装包下载。");
+            throw new ApiException(error instanceof SocketTimeoutException ? 504 : 502, "下载安装包失败，请检查网络或改用夸克网盘下载。");
+        } finally {
+            if (connection != null) { connections.remove(id); connection.disconnect(); }
+            if (tempFile.exists()) tempFile.delete();
+        }
+    }
+    private void openDownloadedUpdate(String id) throws Exception {
+        final File apk;
+        final String expectedSha;
+        synchronized (releaseLock) {
+            apk = lastUpdateApk;
+            expectedSha = lastUpdateSha256;
+        }
+        if (apk == null || expectedSha == null || !apk.isFile())
+            throw new ApiException(404, "未找到刚下载的安装包，请重新下载。");
+        if (!expectedSha.equals(fileSha256(apk)))
+            throw new ApiException(502, "安装包内容已发生变化，请重新下载。");
+        final Uri uri = ShareFiles.uriForUpdateApk(this, apk);
+        runOnUiThread(() -> {
+            if (destroyed) return;
+            try {
+                if (!getPackageManager().canRequestPackageInstalls()) {
+                    Intent settings = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
+                    startActivity(settings);
+                    deliver(id, true, new JSONObject().put("opened", false).put("needsPermission", true));
+                    return;
+                }
+                Intent install = new Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(install);
+                deliver(id, true, new JSONObject().put("opened", true));
+            } catch (Exception ignored) {
+                try { deliver(id, false, new JSONObject().put("status", 502).put("error", "无法直接调起系统安装器，请前往手机「文件管理 -> 下载」点击安装包覆盖安装。")); }
+                catch (Exception ignoredAgain) {}
+            }
+        });
     }
     private void deliver(String id, boolean ok, JSONObject value) {
         runOnUiThread(() -> {
@@ -729,11 +944,16 @@ public final class MainActivity extends Activity {
                         });
                         return;
                     }
+                    if (method.equals("openDownloadedUpdate")) {
+                        openDownloadedUpdate(id);
+                        return;
+                    }
                     if (method.equals("status")) result = status();
                     else if (method.equals("configure")) result = configure(input);
                     else if (method.equals("evaluate")) result = evaluate(id, input);
                     else if (method.equals("recognizeScreenshot")) result = recognizeScreenshot(id, input);
                     else if (method.equals("checkUpdates")) result = checkUpdates(id, input.opt("fresh") instanceof Boolean && input.optBoolean("fresh"));
+                    else if (method.equals("downloadUpdate")) result = downloadUpdate(id, input);
                     else throw new ApiException(400, "不支持的操作。");
                     if (!cancelled.contains(id)) deliver(id, true, result);
                 } catch (Exception error) {

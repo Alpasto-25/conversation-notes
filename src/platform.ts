@@ -6,7 +6,14 @@ import { providerName } from "../shared/models";
 import { normalizeOpenRouterResult, screenshotInputSchema, SCREENSHOT_PROVIDERS, parseScreenshotText, type ScreenshotProvider } from '../shared/openrouter';
 import { validateReturnedUsage } from '../shared/provider-contract';
 import type { AnalysisUsage } from '../shared/usage';
-import { RELEASES_URL, QUARK_DOWNLOAD_URL, type BuildInfo } from "../shared/updates";
+import {
+  RELEASES_URL,
+  QUARK_DOWNLOAD_URL,
+  isAllowedUpdateAssetUrl,
+  resolveReleaseDownload,
+  type BuildInfo,
+  type UpdateDownloadSpec,
+} from "../shared/updates";
 import { analyzeSemantics, semanticFailureDetails, semanticGuidanceSchema, type SemanticRequest } from '../shared/semantics';
 import { analyzeJevSemantics } from '../shared/semantic-judgment';
 import type { AnalysisConfiguration } from '../shared/analysis-mode';
@@ -27,7 +34,8 @@ type NativeBridge = {
   call(id: string, method: string, payload: string): void;
   cancel(id: string): void;
 };
-type DesktopMessage = { id: string; ok: boolean; value: unknown };
+export type UpdateDownloadProgress = { received: number; total: number };
+type DesktopMessage = { id: string; ok?: boolean; value?: unknown; progress?: UpdateDownloadProgress };
 type DesktopWebView = {
   postMessage(value: unknown): void;
   addEventListener(name: "message", callback: (event: { data: DesktopMessage }) => void): void;
@@ -37,6 +45,7 @@ declare global {
     chrome?: { webview?: DesktopWebView };
     DialogueNative?: NativeBridge;
     __dialogueNativeResolve?: (id: string, ok: boolean, value: unknown) => void;
+    __dialogueNativeProgress?: (id: string, progress: UpdateDownloadProgress) => void;
     __notebookBack?: () => boolean;
   }
 }
@@ -47,7 +56,8 @@ if (isDesktop && window.chrome?.webview) {
     cancel: (id) => webview.postMessage({ id, method: "cancel" }),
   };
   webview.addEventListener("message", ({ data }) => {
-    window.__dialogueNativeResolve?.(data.id, data.ok, data.value);
+    if (data.progress) window.__dialogueNativeProgress?.(data.id, data.progress);
+    else window.__dialogueNativeResolve?.(data.id, Boolean(data.ok), data.value);
   });
 }
 const pending = new Map<
@@ -55,9 +65,13 @@ const pending = new Map<
   {
     resolve: (value: unknown) => void;
     reject: (error: unknown) => void;
+    onProgress?: (progress: UpdateDownloadProgress) => void;
   }
 >();
 if (isNative) {
+  window.__dialogueNativeProgress = (id, progress) => {
+    pending.get(id)?.onProgress?.(progress);
+  };
   window.__dialogueNativeResolve = (id, ok, value) => {
     const request = pending.get(id);
     if (!request) return;
@@ -68,7 +82,7 @@ if (isNative) {
         new ProviderError(
           error.status || 502,
           error.error || "请求失败，请重试。",
-          error.code === 'max_tokens_exceeded' ? error.code : undefined,
+          error.code === 'max_tokens_exceeded' || error.code === 'openrouter_decision_refused' ? error.code : undefined,
         ),
       );
     }
@@ -79,6 +93,7 @@ function nativeCall<T>(
   payload: unknown = {},
   signal?: AbortSignal,
   timeout = 90000,
+  onProgress?: (progress: UpdateDownloadProgress) => void,
 ): Promise<T> {
   const bridge = window.DialogueNative;
   if (!bridge)
@@ -103,6 +118,7 @@ function nativeCall<T>(
       reject(new Error(method === "exportNotes" ? "保存等待超时，请重新导出。" : `${platform ? `${platform}：` : ""}连接超时，请检查网络后重试。`));
     }, timeout);
     pending.set(id, {
+      onProgress,
       resolve: (value) => {
         finish();
         resolve((method === 'evaluate' ? normalizeOpenRouterResult(value) : value) as T);
@@ -247,6 +263,52 @@ export async function checkUpdates(signal?: AbortSignal, fresh = false): Promise
   const response = await fetch(`/api/updates${fresh ? "?fresh=1" : ""}`, { signal, credentials: "omit", cache: "no-store" });
   if (!response.ok) throw new Error("更新检查暂不可用，请检查网络后重试，也可直接前往夸克网盘下载。");
   return response.json();
+}
+export type UpdateDownloadOutcome = {
+  saved: boolean;
+  asset: string;
+  location?: string;
+  bytes?: number;
+  sha256?: string;
+  canInstall?: boolean;
+  canReveal?: boolean;
+  browserOpened?: boolean;
+};
+export async function downloadUpdatePackage(
+  knownSpec?: UpdateDownloadSpec,
+  onProgress?: (progress: UpdateDownloadProgress) => void,
+  signal?: AbortSignal,
+): Promise<UpdateDownloadOutcome> {
+  const targetPlatform: "windows" | "android" =
+    APP_BUILD.platform === "android" ||
+    (APP_BUILD.platform === "web" && typeof navigator !== "undefined" && /android/i.test(navigator.userAgent))
+      ? "android"
+      : "windows";
+  const spec =
+    knownSpec && isAllowedUpdateAssetUrl(knownSpec.url, targetPlatform, knownSpec.version)
+      ? knownSpec
+      : resolveReleaseDownload(await checkUpdates(signal, false), targetPlatform);
+  if (isNative) {
+    return nativeCall<UpdateDownloadOutcome>(
+      "downloadUpdate",
+      { asset: spec.asset, url: spec.url, ...(spec.sha256 ? { sha256: spec.sha256 } : {}) },
+      signal,
+      600000,
+      onProgress,
+    );
+  }
+  const link = document.createElement("a");
+  link.href = spec.url;
+  link.download = spec.asset;
+  link.rel = "noopener noreferrer";
+  link.click();
+  return { saved: true, asset: spec.asset, location: "浏览器下载列表", browserOpened: true };
+}
+export function openDownloadedUpdate(): Promise<{ opened: boolean; needsPermission?: boolean }> {
+  return nativeCall("openDownloadedUpdate");
+}
+export function revealDownloadedUpdate(): Promise<{ opened: boolean }> {
+  return nativeCall("revealDownloadedUpdate");
 }
 export function openReleasePage(): Promise<unknown> {
   if (isNative) return nativeCall("openRelease");

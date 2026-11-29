@@ -4,7 +4,7 @@ import { getProviderConfig, getSemanticProviderConfig, type ProviderConfig } fro
 import type { SemanticPayload } from '../shared/semantics';
 import { ProviderError, validateResult, jevBudgetErrorCode } from "../shared/provider-contract";
 import { deepseekRequest, deepseekEnvelope, evaluateCausalDeepseek, type DeepseekRequest } from '../shared/deepseek';
-import { normalizeOpenRouterResult, screenshotInputSchema, SCREENSHOT_PROVIDERS, SCREENSHOT_INSTRUCTIONS } from '../shared/openrouter';
+import { normalizeOpenRouterResult, openRouterRefusalCode, OPENROUTER_REFUSAL_MESSAGE, screenshotInputSchema, SCREENSHOT_PROVIDERS, SCREENSHOT_INSTRUCTIONS } from '../shared/openrouter';
 export { ProviderError, validateResult } from "../shared/provider-contract";
 
 export function providerErrorMessage(error: unknown, fallbackName = '') {
@@ -88,6 +88,9 @@ async function evaluateOnce(payload: SystemOneRequest<Questions> & { deepseekMes
         }
       } else if (config.provider === 'typesafe' && response.status === 400) {
         code = jevBudgetErrorCode(await response.json().catch(() => null));
+      } else if (config.provider === 'openrouter' && response.status === 502) {
+        code = openRouterRefusalCode(await response.json().catch(() => null));
+        if (code) throw new ProviderError(502, OPENROUTER_REFUSAL_MESSAGE, code);
       } else {
         await response.body?.cancel();
       }

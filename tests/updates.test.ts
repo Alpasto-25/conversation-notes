@@ -1,9 +1,24 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildInfoSchema, compareVersions, inspectRelease, RELEASES_URL, QUARK_DOWNLOAD_URL, QUARK_EXTRACTION_CODE, UPDATE_MARKER, type BuildInfo } from "../shared/updates";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  buildInfoSchema,
+  compareVersions,
+  inspectRelease,
+  isAllowedUpdateAssetUrl,
+  isAllowedUpdateRedirectUrl,
+  resolveReleaseDownload,
+  RELEASES_URL,
+  QUARK_DOWNLOAD_URL,
+  QUARK_EXTRACTION_CODE,
+  UPDATE_MARKER,
+  type BuildInfo,
+} from "../shared/updates";
 import { readFile } from "node:fs/promises";
 import { createReleaseChecker } from "../server/updates";
 import { releaseChanges, shouldShowInstalledChanges } from '../shared/updates';
+import { UpdateDownloads } from "../src/UpdateDownloads";
 
 const current: BuildInfo = { schema: 1, platform: "windows", version: "1.1.0", buildId: "local-build-0001", builtAt: "2026-01-01T00:00:00.000Z" };
 const android = { ...current, platform: "android" as const };
@@ -154,5 +169,72 @@ test("native download methods and UI point at the same fixed Quark share", async
     const source = await readFile(new URL(file, import.meta.url), 'utf8');
     assert(source.includes(`\"${QUARK_DOWNLOAD_URL}\"`));
     assert(source.includes('\"openQuark\"'));
+    assert(source.includes('\"openRelease\"'));
+    assert(source.includes('\"downloadUpdate\"'));
   }
+});
+
+test("in-app direct download validates official asset URLs, redirect hosts, SHA-256, and preserves all three UI channels", () => {
+  const winRelease = fixture({ platform: "windows", version: "1.1.7" });
+  const inspected = inspectRelease(winRelease, current);
+  assert.equal(inspected.status, "available");
+  assert.deepEqual(inspected.download, {
+    version: "1.1.7",
+    asset: "ConversationNotes-Setup-1.1.7-x64.exe",
+    url: "https://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.7/ConversationNotes-Setup-1.1.7-x64.exe",
+    size: 100,
+    sha256: "a".repeat(64),
+  });
+  assert.deepEqual(resolveReleaseDownload(winRelease, "windows"), inspected.download);
+  assert.throws(() => resolveReleaseDownload(winRelease, "android"), /本系统安装包/);
+
+  assert.equal(
+    isAllowedUpdateAssetUrl(
+      "https://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.7/ConversationNotes-Setup-1.1.7-x64.exe",
+      "windows",
+      "1.1.7",
+    ),
+    true,
+  );
+  assert.equal(
+    isAllowedUpdateAssetUrl(
+      "https://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.7/conversation-notes-1.1.7.apk",
+      "android",
+      "1.1.7",
+    ),
+    true,
+  );
+  for (const rejected of [
+    "http://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.7/ConversationNotes-Setup-1.1.7-x64.exe",
+    "https://github.com/other/repo/releases/download/v1.1.7/ConversationNotes-Setup-1.1.7-x64.exe",
+    "https://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.7/ConversationNotes-Setup-1.1.7-x64.exe?token=1",
+    "https://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.7/conversation-notes-1.1.7.apk",
+  ]) {
+    assert.equal(isAllowedUpdateAssetUrl(rejected, "windows", "1.1.7"), false);
+  }
+
+  for (const allowedRedirect of [
+    "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123?X-Amz-Signature=abc",
+    "https://release-assets.githubusercontent.com/github-production-release-asset/456",
+    "https://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.7/ConversationNotes-Setup-1.1.7-x64.exe",
+  ]) {
+    assert.equal(isAllowedUpdateRedirectUrl(allowedRedirect), true);
+  }
+  for (const rejectedRedirect of [
+    "http://objects.githubusercontent.com/asset",
+    "https://githubusercontent.com.evil.example/asset",
+    "https://user@objects.githubusercontent.com/asset",
+    "https://objects.githubusercontent.com:8443/asset",
+    "https://objects.githubusercontent.com/asset#frag",
+  ]) {
+    assert.equal(isAllowedUpdateRedirectUrl(rejectedRedirect), false);
+  }
+
+  const html = renderToStaticMarkup(createElement(UpdateDownloads, { result: inspected }));
+  assert.match(html, /软件内直接下载 v1\.1\.7/);
+  assert.match(html, /夸克网盘下载/);
+  assert.match(html, /GitHub 发布页/);
+  assert.ok(html.includes(QUARK_EXTRACTION_CODE));
+  assert.ok(html.includes(QUARK_DOWNLOAD_URL));
+  assert.ok(html.includes(RELEASES_URL));
 });

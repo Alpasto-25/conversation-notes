@@ -61,7 +61,7 @@ export class ProviderError extends Error {
   constructor(
     readonly status: number,
     message: string,
-    readonly providerCode?: typeof JEV_TOKEN_BUDGET_ERROR,
+    readonly providerCode?: typeof JEV_TOKEN_BUDGET_ERROR | 'openrouter_decision_refused',
   ) {
     super(message);
   }

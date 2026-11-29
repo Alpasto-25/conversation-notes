@@ -163,6 +163,18 @@ namespace ConversationNotes
                     return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"model\":\"openai/gpt-6-luna-decisions\",\"answers\":{},\"usage\":{\"input_tokens\":80,\"output_tokens\":0,\"cost\":0.000008}}") };
                 };
                 Check(Json.Encode(await visionClient.Evaluate(Payload(), CancellationToken.None)).Contains("0.000008"), "decision reported cost passes through native transport");
+                int refusalCalls = 0;
+                visionHandler.Run = (request, token) => {
+                    refusalCalls++;
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StringContent(Json.Encode(new { error = new { code = 502, message = "OpenAI refused to answer question \"private-question\"", raw = TestKey } })) });
+                };
+                try { await visionClient.Evaluate(Payload(), CancellationToken.None); throw new Exception("Expected decision refusal"); }
+                catch (ApiException error) {
+                    Check(error.Status == 502 && error.Code == "openrouter_decision_refused", "native OpenRouter identifies model refusal instead of a balance or network failure");
+                    Check(error.Message == ModelClient.DecisionRefusalMessage && !error.Message.Contains(TestKey) && !error.Message.Contains("private-question"), "native refusal only exposes fixed recovery guidance");
+                }
+                Check(refusalCalls == 1, "model refusal does not retry a paid decision request");
+                Check(!ModelClient.DecisionRefused(Json.Decode("{\"error\":{\"message\":\"Provider returned error\"}}")) && !ModelClient.DecisionRefused(null), "unrecognized upstream failures stay distinct from refusal");
                 visionHandler.Run = async (request, token) => {
                     Dictionary<string, object> sent = Json.Decode(await request.Content.ReadAsStringAsync());
                     Check(request.RequestUri.AbsoluteUri == "https://openrouter.ai/api/v1/chat/completions", "screenshot uses fixed vision endpoint");
@@ -417,6 +429,63 @@ namespace ConversationNotes
             {
                 try { await releases.Check(cancel.Token); throw new Exception("Expected release cancellation"); }
                 catch (OperationCanceledException) { Check(true, "release cancellation reaches native HTTP"); }
+            }
+            Check(ReleaseClient.IsAllowedAssetUrl("https://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.7/ConversationNotes-Setup-1.1.7-x64.exe", "ConversationNotes-Setup-1.1.7-x64.exe"), "official Windows setup asset URL accepted");
+            foreach (string badAssetUrl in new[] {
+                "http://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.7/ConversationNotes-Setup-1.1.7-x64.exe",
+                "https://github.com/other/repo/releases/download/v1.1.7/ConversationNotes-Setup-1.1.7-x64.exe",
+                "https://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.7/ConversationNotes-Setup-1.1.7-x64.exe?x=1",
+                "https://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.6/ConversationNotes-Setup-1.1.7-x64.exe"
+            }) Check(!ReleaseClient.IsAllowedAssetUrl(badAssetUrl, "ConversationNotes-Setup-1.1.7-x64.exe"), "forged or mismatched asset URL rejected");
+            Check(ReleaseClient.IsAllowedRedirectUri(new Uri("https://objects.githubusercontent.com/github-production-release-asset/1?sig=ok")), "GitHub CDN redirect allowed");
+            Check(!ReleaseClient.IsAllowedRedirectUri(new Uri("https://githubusercontent.com.evil.example/setup.exe")), "foreign redirect host rejected");
+            string updateDir = Path.Combine(folder, "update-downloads");
+            byte[] fakeSetup = new byte[4096];
+            fakeSetup[0] = (byte)'M'; fakeSetup[1] = (byte)'Z';
+            for (int i = 2; i < fakeSetup.Length; i++) fakeSetup[i] = (byte)((i * 31) & 0xff);
+            string fakeSha;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(fakeSetup);
+                var sb = new System.Text.StringBuilder(64);
+                for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2", System.Globalization.CultureInfo.InvariantCulture));
+                fakeSha = sb.ToString();
+            }
+            string assetName = "ConversationNotes-Setup-1.1.7-x64.exe";
+            string assetUrl = "https://github.com/Alpasto-25/conversation-notes/releases/download/v1.1.7/" + assetName;
+            FakeHttp downloadHttp = new FakeHttp();
+            downloadHttp.Run = (request, token) => {
+                if (request.RequestUri.Host == "github.com") {
+                    var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                    redirect.Headers.Location = new Uri("https://objects.githubusercontent.com/release-asset/test-setup");
+                    return Task.FromResult(redirect);
+                }
+                var ok = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(fakeSetup) };
+                ok.Content.Headers.ContentLength = fakeSetup.Length;
+                return Task.FromResult(ok);
+            };
+            using (ReleaseClient downloader = new ReleaseClient(new HttpClient(downloadHttp)))
+            {
+                long lastReceived = -1, lastTotal = -1;
+                var dlPayload = new Dictionary<string, object> { { "asset", assetName }, { "url", assetUrl }, { "sha256", fakeSha } };
+                var dlResult = Json.Decode(Json.Encode(await downloader.Download(dlPayload, folder, (r, t) => { lastReceived = r; lastTotal = t; }, CancellationToken.None, updateDir)));
+                Check(Json.Text(dlResult, "sha256") == fakeSha && lastReceived == fakeSetup.Length && lastTotal == fakeSetup.Length, "in-app update follows GitHub CDN redirect, reports progress and verifies SHA-256");
+                string launchedPath = null, revealedPath = null;
+                downloader.OpenDownloaded(p => launchedPath = p);
+                downloader.RevealDownloaded(p => revealedPath = p);
+                Check(launchedPath == Path.Combine(updateDir, assetName) && revealedPath == launchedPath, "verified downloaded installer can be opened or revealed");
+                File.WriteAllBytes(launchedPath, new byte[] { (byte)'M', (byte)'Z', 0, 1 });
+                Reject(() => downloader.OpenDownloaded(p => launchedPath = p), 502, "tampered installer after download is blocked before launch");
+                var badShaPayload = new Dictionary<string, object> { { "asset", assetName }, { "url", assetUrl }, { "sha256", new string('b', 64) } };
+                try { await downloader.Download(badShaPayload, folder, null, CancellationToken.None, Path.Combine(folder, "bad-sha")); throw new Exception("Expected SHA mismatch"); }
+                catch (ApiException error) { Check(error.Status == 502 && !File.Exists(Path.Combine(folder, "bad-sha", assetName)), "SHA-256 mismatch deletes temp file and blocks saving"); }
+                downloadHttp.Run = (request, token) => {
+                    var evilRedirect = new HttpResponseMessage(HttpStatusCode.Found);
+                    evilRedirect.Headers.Location = new Uri("https://evil.example/setup.exe");
+                    return Task.FromResult(evilRedirect);
+                };
+                try { await downloader.Download(dlPayload, folder, null, CancellationToken.None, Path.Combine(folder, "bad-redirect")); throw new Exception("Expected redirect block"); }
+                catch (ApiException error) { Check(error.Status == 502, "untrusted redirect host blocked during binary download"); }
             }
             Console.WriteLine("Desktop offline checks passed: " + checks);
         }

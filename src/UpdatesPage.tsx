@@ -28,8 +28,8 @@ export function UpdatesPage({ updates }: { updates: ReturnType<typeof useUpdates
     <div className="update-actions">
       <button className="secondary" disabled={updates.checking} onClick={check}><RefreshCw size={16} className={updates.checking ? "update-spinner" : undefined} /> {updates.checking ? "检查中…" : "检查更新"}</button>
     </div>
-    <UpdateDownloads />
+    <UpdateDownloads result={updates.result} />
     <label className="update-preference"><input type="checkbox" checked={updates.automatic} onChange={e => updates.setAutomatic(e.target.checked)} /> 自动检查更新</label>
-    <p>只检查版本，不自动安装。检查失败时可直接下载。</p>
+    <p>支持软件内直接下载并校验安装包，不会未经确认静默安装；同时保留夸克网盘与 GitHub 发布页下载。</p>
   </section>;
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 
-const key = "conversation-notes-sidebar-width-v1", minimum = 224;
-const defaultWidth = () => Math.max(minimum, Math.min(308, innerWidth * .16));
+const key = "conversation-notes-sidebar-width-v1", minimum = 248;
+const defaultWidth = () => Math.max(256, Math.min(308, innerWidth * .195));
 function readWidth() {
   try { const value = Number(localStorage.getItem(key)); return Number.isFinite(value) && value >= minimum ? Math.min(640, value) : defaultWidth(); }
   catch { return defaultWidth(); }
